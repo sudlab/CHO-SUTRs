@@ -1,8 +1,10 @@
-# fernholz-et-al-sutrs
+# CHO SUTRs Code Repository
 
 This repository contains the analysis code associated with Fernholz et al (2026), "Synthetic 3′ Untranslated Regions Derived from Endogenous Motifs Enhance Protein Expression in Mammalian Cells".
 
 ## Pipelines
+
+Bioinformatic pipelines used in our analysis can be found in /pipelines
 
 ### Pipeline 1 - pipeline_slamdunk_umis
 Purpose: For 3' end mRNA SLAMseq analysis with SLAM-DUNK and estimation of endogenous mRNA half-lives based on Tcounts in sequencing reads.
@@ -16,5 +18,5 @@ Purpose: For LASSO regression of endogenous stability and translation datasets a
 ### Pipeline 4 - pipeline_library_seq
 Purpose: For quantification of synthetic 3' UTR sequences from SUTR library decay and translation screening assays.
 
-## Reproducibility
+## Running Pipelines
 See the README within each pipeline for further details regarding dependencies, inputs, and execution.
