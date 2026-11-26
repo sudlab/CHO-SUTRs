@@ -1,0 +1,142 @@
+---
+title: "Report_motifs_sUTR"
+output:
+  html_document:
+    df_print: paged
+params:
+    infile: ''
+---
+
+## Basic report of motif diversity in set.  
+  
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+library("rmarkdown")
+library("tidyverse")
+library("gridExtra")
+library("kableExtra")
+library("corrplot")
+#knitr::opts_knit$set(root.dir ="/mnt/stanage/mnt/parscratch/users/bo1cv/private/SynthUTR_hepG2_a549/library_screening/a549_stability/")
+#"/mnt/stanage/mnt/parscratch/users/bo1cv/private/SynthUTR_hepG2_a549/library_screening/highstab_list_filtered_oligos.list"
+```
+
+  
+```{r functions, include=FALSE}
+list_motifs <- readLines(params$infile)
+#Functions
+plot_motifs_occurences <- function(naming) {
+  adataframe <- sutr_counts[[naming]]
+  motif_occurences <- adataframe%>% dplyr::select(sUTR_ID, MotifsOrder) %>%
+      separate_longer_delim(MotifsOrder, ",") %>%
+  group_by(MotifsOrder) %>%
+      summarise(NumberOfOccurences = n_distinct(sUTR_ID))
+  ggplot(motif_occurences, 
+         mapping = aes(x = reorder(MotifsOrder, -NumberOfOccurences, sum), y = NumberOfOccurences)) + 
+  geom_col( fill = "aquamarine4") +
+  geom_hline(yintercept = mean(motif_occurences$NumberOfOccurences)) +
+  geom_hline(yintercept = median(motif_occurences$NumberOfOccurences), linetype=2) +
+    theme_linedraw( ) +
+    theme(axis.text.x=element_blank())+
+    labs(title= naming,
+         x = "Number of occurences of motif in sUTRs",
+         yl = "Count")
+}
+
+jaccard_similarity <- function(A, B) {
+  intersection = length(intersect(A, B))
+  union = length(A) + length(B) - intersection
+  return (intersection/union)
+}
+
+check_motif_list <- function(x) {
+    motif_occurences <- x%>% dplyr::select(sUTR_ID, MotifsOrder) %>%
+      separate_longer_delim(MotifsOrder, ",") %>% pull(MotifsOrder) %>%
+      unique()
+    if (all(list_motifs %in% motif_occurences) == TRUE) {
+      return("All motifs present")
+    } else {
+      return( paste0("Missing: ", paste(list_motifs[!(list_motifs %in% motif_occurences)], collapse = ", ") ) )
+    }
+}
+```
+
+  
+Resume table of detected sUTRs and their motifs number.   
+  
+
+```{r short_resume, echo=FALSE}
+
+counts <- list.files("./sutrCounts.dir", pattern = "counts.tsv$", full.names = T)
+sutr_counts <- lapply(counts, function(x)  read.delim(x) %>%
+  mutate(MotifsOrder = str_remove_all(MotifsOrder,"'|\\[|\\]|\\ ")))
+namiing <- str_remove_all(counts, "\\.\\/sutrCounts\\.dir\\/|_sUTR_counts.tsv")
+names(sutr_counts) <- namiing
+
+combined_counts <- do.call(rbind, Map(cbind, sutr_counts, sample = namiing))  
+
+table_resume <- combined_counts %>%
+  group_by(sample) %>%
+  summarise("Number of sUTRs" = round(n()),
+            "Average length" = round(mean(length)),
+            "Average number of motifs per sUTR" = round(mean(NumberOfMotifs)))
+
+table_resume %>% kable() %>% 
+      kable_styling("striped", full_width = F) 
+```
+
+  
+Quick check if all motifs are present in each sample (unlikely to not be the case but checking anyway).  
+  
+
+```{r motifs, echo=FALSE}
+#Check for presence of all motifs in samples
+sapply(sutr_counts, check_motif_list) %>% 
+  kable(col.names = "") %>% 
+  kable_styling("striped", full_width = F) 
+```
+
+
+Plots of motif occurrences in the different samples.   
+  
+```{r occurances, echo=FALSE, include=TRUE, cache = FALSE, fig.width=12, fig.height=12}
+plots <- lapply(names(sutr_counts), plot_motifs_occurences)
+gridExtra::grid.arrange(grobs = plots)
+```
+
+  
+[line = mean, dotted line = median]
+
+  
+
+## Shared sUTRs between samples
+  
+```{r total_shared, echo=FALSE}
+list_sUTRs <- sapply(sutr_counts, function(x) x %>% pull(MotifsOrder))
+```
+  
+All samples shared in total `r length(Reduce(intersect, list_sUTRs))` sUTRs.
+
+  
+Table showing number of shared UTRs between samples of same replicate  
+  
+
+```{r shared, echo=FALSE}
+replicates <- unique(str_extract(namiing, "R[:digit:]+"))
+
+N_in_Rep <- sapply(replicates, function(x) length(Reduce(intersect, list_sUTRs[grep(x, names(list_sUTRs))]))     )
+N_in_Rep %>% kable(col.names = "Number of shared sUTRs") %>% 
+      kable_styling("striped", full_width = F) 
+```
+
+  
+Graph of Jaccard indexes between samples.  
+  
+
+```{r Jaccard index, echo = FALSE}
+J_score <- sapply(list_sUTRs, function(x) sapply(list_sUTRs, function(y) {jaccard_similarity(x, y)}) )
+corrplot(J_score, method = "color",col.lim = c(0, 1), col = COL1(sequential = 'Greys', n = 200),  type = 'upper')
+```
+
+  
+END.

@@ -1,0 +1,59 @@
+###Trimming option with cutadapt###
+#See cutadapt manual
+#do trimming (1) or not (0)
+trimming: 1
+adapters1: -a AGATCGGAAGAGCACACGTCTGAACTCCAGTCAC -A AGATCGGAAGAGCGTCGTGTAGGGAAAGAGTGT
+adapters2: -g ACACTCTTTCCCTACACGACGCTCTTCCGATCT -G GTGACTGGAGTTCAGACGTGTGCTCTTCCGATCT
+
+###UMI tools options###
+bc_pattern: '(?P<umi_1>.{8})(?P<discard_1>AAACGGCCGGCC){e<=2}'
+
+###Merge options###
+merge:
+    number_of_threads: 2
+    min_alignment: 30
+    fraction_mismatch_align: 0.10
+    #Write additional options such as dovetailing -d
+    options: -d
+    #Number of min number of linkers possible in a 300bp sUTRs
+    n_link: 6
+
+###Spike-in sequence options###
+#Spike-in sequence ? 0 No, 1 Yes
+spikein: 0
+#Yes, provide path to spikein fasta
+fasta_spike: my_spikein.fa
+
+###Motif content options###
+motifs:
+    #Number of reads to process in parallel
+    split_size: 2000000
+    #List of motifs (with Ts)
+    #Linker sequence cannot be within a motif.
+    motifs_list: "/path/to/data/highstab_Ts.list"
+    #Linker sequence
+    linker: TCTAGC
+    #Upstream and downstream sequences of insert
+    upstream: AAACGGCCGGCC
+    downstream: CCTGCAGGCGGGG
+    #RE sites
+    5primeRE: TCTAGA
+    3primeRE: GCTAGC
+    #Number of mismatches allowed in Motif/Linker
+    motif_mismatch: 1
+    #Number of mismatches allowed in linker
+    linker_mismatch: 0
+
+###Experiment###
+#Run tripseq analysis? 0 No, 1 Yes
+tripseq: 1
+#Run stability analysis? 0 No, 1 Yes
+stability: 1 
+#Count threshold per replicate
+replicates_threshold: 1
+#Norm method for stability analysis
+#Can be be 'None', total', 'spikein', 'deseq', 'quantile'
+norm: None
+
+
+

@@ -1,0 +1,6 @@
+################################
+# pipeline polyA calling
+################################
+
+# location of genome, needs to be set (indexing done with slamdunk map)
+genome_path: /path/to/genomes/index/criGri_PICRsm.fa

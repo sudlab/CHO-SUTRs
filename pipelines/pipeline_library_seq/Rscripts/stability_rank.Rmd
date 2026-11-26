@@ -1,0 +1,179 @@
+---
+title: "Stability Analysis"
+author: "Mikayla Fernholz"
+output: html_document
+---
+
+# Overview
+
+The goal of this notebook is to rank synthetic UTRs by their stability.  
+
+**Experiment Summary: **  
+Cells were transfected with an IVT RNA SUTR library and assessed over 24 hours.  
+
+- 1 h timepoint : This is considered the reference time point. 
+- 12 h timepoint  
+- 24 h timepoint  
+
+Libraries were prepared using lexogen quant-seq fwd with custom library generation primers and sequenced at 100M reads per sample.
+
+**Objectives: **  
+1. Filter for SUTRs with sufficient evidence: Explore filtering criteria to retain SUTRs with evidence across replicates. 
+2. Normalize the data to spike-in RNA. 
+3. Calculate the half-life:  Compute half-life for each identified SUTR in every replicate by fitting a first-order exponential decay model.
+4. Generate a ranked list of SUTRs: Create a ranked list of SUTRs based off their estimated half-lives. 
+
+# Data preparation and pre-processing
+
+```{r setup}
+knitr::opts_knit$set(root.dir = getwd()) # look for files relative to the current dir
+library(tidyverse)
+library(DESeq2)
+library(ggrepel)
+library(RColorBrewer)
+library(ggpubr)
+library(gridExtra)
+
+#function for turning a count df (one col per sample) into long format (one row per rep + time + sUTR)
+make_longer <- function(df){
+  df %>% 
+      rownames_to_column(var = "SUTR_ID") %>%
+      pivot_longer(cols = starts_with("stab"),
+               names_to = c("time", "replicate"),
+               names_pattern = ".*_(.*)h_(R\\d)") %>% 
+      mutate(time = as.numeric(time))
+}
+```
+
+## Import and format SUTR counts
+
+```{r dataFormatting, message = F}
+#Create table of SUTRs across all samples
+files.list <- list.files(pattern = "sUTR_counts\\.tsv$",
+  full.names = TRUE,
+  recursive = TRUE) # get all the sutr counts tsvs
+sample_names <- strsplit(basename(files.list), "_sUTR_counts.tsv") %>% unlist() #Get the basename
+names(files.list) <- sample_names #Name the file list
+
+#Make list of data tables containing MotifOrder, length, NumOfMotifs, Counts
+my.datatables <- lapply(files.list, function(x) {read.table(x, header =T,  sep = '\t') %>% dplyr::select(-sUTR_ID, -IsUniqueSingletonUMI)})
+
+# Merge all the tables together, where an SUTR is not present in a sample put a 0
+# there will be a count col for each sample
+merged_df <- my.datatables %>%
+  purrr::reduce(function(x, y) full_join(x, y, by = c("MotifsOrder", "length", "NumberOfMotifs"))) %>% 
+  mutate_all(~tidyr::replace_na(., 0))
+merged_df$SUTR_ID <- seq_len(nrow(merged_df)) #give each utr an id
+
+#making a separate df to store ID and utr info, and a separate df to store id and counts
+SUTR_info <- merged_df %>% dplyr::select(SUTR_ID, MotifsOrder, length, NumberOfMotifs)
+SUTR_counts <- merged_df %>% column_to_rownames("SUTR_ID") %>% dplyr::select(starts_with("counts"))
+names(SUTR_counts) <- names(my.datatables) #assign sample names to count columns
+rm(my.datatables)
+rm(merged_df)
+gc()
+
+# make it longer for analysis
+counts_longer <- make_longer(SUTR_counts)
+```
+
+## Filter SUTRs
+
+```{r filtering}
+# filter for > 1count in 1h and >= 1 count in 12h and 24h in 2 reps
+sutrs_passing_filter <- counts_longer %>% pivot_wider(names_from = time, values_from = value) %>% 
+  filter(`12` > 0 & `24` > 0 & `1` > 1) %>% # filter for 12 >=0 and 1h >1
+  pivot_longer(cols = c(`12`,`1`,`24`), names_to = "time", values_to = "value") %>% 
+  group_by(SUTR_ID) %>% 
+  filter(n_distinct(replicate)>1) %>%  # require 2 reps to meet this condition
+  mutate(time = as.numeric(time)) %>% 
+  ungroup() %>% pull(SUTR_ID)
+
+# get the data for the sutrs that pass the filter
+counts_longer <- counts_longer %>% filter(SUTR_ID %in% sutrs_passing_filter)
+```
+
+## Import spike-in counts
+
+```{r spikeIn}
+# spike-in count files
+spikeIn <- list.files("./filteredSpikeIn.dir", pattern = "*.spikein.dedup.count", full.names = TRUE)
+spikeIn_count <- lapply(spikeIn, function(x) as.integer(readLines(x)))
+names(spikeIn_count) <- str_remove(basename(spikeIn), pattern = "\\.merged\\.spikein\\.dedup\\.count")
+spikeIn_count <- spikeIn_count %>% as.data.frame() %>%  
+  pivot_longer(cols = starts_with("stab"),
+        names_to = c("time", "replicate"),
+        names_pattern = ".*_(.*)h_(R\\d)",
+        values_to = "spikeIn") %>% 
+  mutate(time = as.numeric(time))
+```
+
+## Spike-in normalization
+
+```{r}
+counts_longer <- counts_longer %>% group_by(replicate) %>% 
+  mutate(total_counts = sum(value)) %>% # offset for modeling
+  ungroup() %>% 
+  arrange(time)
+
+counts_longer <- counts_longer %>% left_join(spikeIn_count)#add the spikeIn
+counts_longer <- counts_longer %>%
+  mutate(norm_value = (value/spikeIn)*(median(spikeIn_count$spikeIn)))
+```
+
+# Stability Modeling 
+
+## Fit DESeq2 model
+
+```{r DESeq2}
+#make count df wider
+counts_wider <- counts_longer %>% 
+  pivot_wider(id_cols=SUTR_ID,names_from=c(time, replicate), values_from=value) %>% 
+  column_to_rownames("SUTR_ID")
+
+# make simple col data
+col_data <- data.frame(sample=colnames(counts_wider)) %>%
+  separate(sample, into=c("time", "replicate"), remove = FALSE) %>%
+  mutate(time=(as.numeric(time))) %>% 
+  column_to_rownames("sample")
+#change count df to matrix
+counts_wider <- counts_wider %>% as.matrix()
+
+all(rownames(col_data) == colnames(counts_wider))
+
+#make dds
+dds <- DESeqDataSetFromMatrix(countData=counts_wider, colData=col_data, design= ~ time)
+
+#spikeIn size factors
+spikeInSizeFactors <- spikeIn_count %>% mutate(spikeInSizeFactors = spikeIn/median(.$spikeIn)) %>% 
+  dplyr::select(-spikeIn) %>% 
+  pivot_wider(names_from = c(time, replicate), values_from = spikeInSizeFactors)
+spikeInSizeFactors <- spikeInSizeFactors[, rownames(col_data)] %>% unlist()
+
+#assign sizeFactors
+sizeFactors(dds) = spikeInSizeFactors
+dds <- estimateDispersions(dds)
+dds <- nbinomWaldTest(dds)
+```
+
+# Final SUTR selection
+
+```{r}
+final_stability <- results(dds) %>% as.data.frame() %>% 
+  rownames_to_column("SUTR_ID") %>% 
+  filter(log2FoldChange < 0, padj < 0.1, !is.na(padj)) %>% 
+  mutate(half_life = 1/-log2FoldChange) %>% 
+  arrange(desc(half_life)) %>% 
+  mutate(Rank = rank(-log2FoldChange, ties.method = "average"))
+
+# get back the motif order, length, num motifs
+final_stability <- final_stability %>% 
+  left_join(SUTR_info %>% mutate(SUTR_ID = as.character(SUTR_ID)), by = "SUTR_ID") %>% 
+  dplyr::select(-SUTR_ID, -NumberOfMotifs, -length) %>% 
+  dplyr::select(SUTR = MotifsOrder, everything())
+
+#write to file
+write.table(final_stability, "ranked_sutrs_stability.tsv", sep = "\t", 
+            quote = F, row.names = F, col.names = T)
+```
+

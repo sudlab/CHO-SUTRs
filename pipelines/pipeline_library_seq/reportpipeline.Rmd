@@ -1,0 +1,418 @@
+---
+title: "Pipeline Report"
+output:
+  html_document:
+    df_print: paged
+---
+
+```{r setup, include = F}
+knitr::opts_knit$set(root.dir = getwd())
+library(tidyverse)
+library(kableExtra)
+```
+
+```{r myfuns, include=F}
+check_empty_list <- function(lst) {
+  if (length(lst) == 0) {
+    return(NA)
+  } else {
+    return(lst)
+  }
+}
+# convert non NA cols of DF to ints
+convert_to_int <- function(col) {
+  ifelse(is.na(col), NA, as.integer(col))
+}
+# convert non NA rows of DF to ints
+convert_to_int_rows <- function(df) {
+  # Apply the conversion function to each element of the dataframe
+  converted_df <- apply(df, MARGIN = c(1,2), FUN = function(x) {
+    ifelse(is.na(x), NA, as.integer(x))
+  })
+  
+  # Convert the result back to a dataframe
+  converted_df <- as.data.frame(converted_df)
+  
+  return(converted_df)
+}
+
+```
+
+```{r getLogs, include=F}
+#Original counts as a vector
+original_nreads <- list.files(pattern = ".nreads$")
+original_counts <- lapply(original_nreads, readLines)
+naming <- str_remove(original_nreads, "\\.nreads")
+names(original_counts) <- naming
+
+#Counts after trimming if ON, as a vector
+trimmed_nreads <- list.files(path = "./trimming.dir", pattern = ".nreads$", full.names = TRUE)
+if (length(trimmed_nreads) != 0) { 
+trimmed_counts <- lapply(trimmed_nreads, readLines)
+names(trimmed_counts) <- naming
+}else{
+  trimmed_counts <- NULL
+}
+
+#Counts after UMI extract 
+umi_files <- list.files(path = "./extractedUMIs.dir", pattern="*.log", full.names = T)
+umi <- lapply(umi_files, readLines)
+umi_passed <- lapply(umi, function(x)  { x <- tail(x)
+                                  x <- x[str_detect(x, "matches read1:")]
+                                  x <- str_extract(pattern="(?<=read1:\\s)[:digit:]+", x)
+                                  return(x)})
+names(umi_passed) <- naming
+umi_failed <- lapply(umi, function(x)  { x <- tail(x)
+                                  x <- x[str_detect(x, "does not match read1")]
+                                  x <- str_extract(pattern="(?<=read1:\\s)[:digit:]+", x)
+                                  return(x)})
+names(umi_failed) <- naming
+
+#Counts after merging
+merge_nreads <- list.files(path = "./mergedReads.dir", pattern = ".nreads$", full.names = TRUE)
+merged_counts <- lapply(merge_nreads, readLines)
+names(merged_counts) <- naming
+
+#Counts for failed merging
+failed_merge <- list.files(path ="./mergedReads.dir", pattern="_failed_stats.txt$", full.names = TRUE)
+failed_counts <- lapply(failed_merge, function(x) read_delim(x, delim = ": ", col_names = c("Metric", "Value"), show_col_types = FALSE))
+names(failed_counts) <- naming
+
+#Counts for the last fragment of merged fastqs
+last_fragments <- list.files(path="./mergedReads.dir", pattern=".fragment", full.names = TRUE)
+
+#Counts after spike-in, counts reads on spike in, if filtering is ON,  
+filter_nreads <- list.files(path = "./filteredSpikeIn.dir", pattern = "*.spikein.log", full.names = TRUE)
+if (length(filter_nreads) != 0) { 
+filtered <- lapply(filter_nreads, readLines)
+mapped_reads <- lapply(filtered, function(x)  {
+                                  once <- x[str_detect(x, "aligned exactly 1 time")]
+                                  more <- x[str_detect(x, "aligned >1 times")]
+                                  once <- as.numeric(str_extract(pattern="[:digit:]+(?=[:space:]\\()", once))
+                                  more <- as.numeric(str_extract(pattern="[:digit:]+(?=[:space:]\\()", more))
+                                  return(sum(once,more))})
+naming <- str_remove_all(filter_nreads, "\\.\\/filteredSpikeIn\\.dir\\/|\\.merged.spikein.log")
+names(mapped_reads) <- naming
+}else(mapped_reads <- NULL)
+
+#Counts from motifContent
+#Metric from motifContent
+motifs <- list.files(path="./motifContent.dir", pattern="_stats.txt", full.names = TRUE)
+motifs_counts <- lapply(motifs, function(x) read_delim(x, 
+                                                       delim = ": ", 
+                                                       col_names = c("Metric", "Value"), 
+                                                       show_col_types = FALSE
+                                                       #col_types returns a warning but no problems
+                                                       #dropping last 2 metric [1:10]
+                                                       )[1:10,])
+
+base_names <- sub(".*/(.*?)(\\.\\d+_stats\\.txt)$", "\\1", motifs) %>% unique()
+# extracting the number of reads from the last fragment files
+selected_files <- list()
+for (base_name in unique(base_names)) {
+  # Filter files with the current base name
+  matching_files <- grep(paste0("\\.\\/motifContent\\.dir\\/", base_name, "\\.\\d+_stats\\.txt$"), motifs, value = TRUE)
+  
+  # Find the file with the highest ending number
+  max_number <- max(as.integer(sub("^.*\\.(\\d+)_stats\\.txt$", "\\1", matching_files)))
+  
+  # Construct the full path of the selected file
+  selected_file <- matching_files[grep(paste0("\\.", max_number, "_stats\\.txt$"), matching_files)]
+  
+  # Add the selected file to the list
+  selected_files[[base_name]] <- selected_file
+}
+last_fragment_reads <- lapply(selected_files, function(x) read_delim(x,
+                                              delim = ": ",
+                                              col_names = c("Metric", "Value"), 
+                                                       show_col_types = FALSE,
+                                              )[1,])
+names(last_fragment_reads) <- str_remove_all(names(last_fragment_reads), "\\.merged")
+
+naming <- sub(".*/(.*?)(\\.merged\\.\\d+_stats\\.txt)$", "\\1", motifs) 
+#Pool fragment Metrics
+combined_counts_metrics <- do.call(rbind, Map(cbind, motifs_counts, sample = naming))
+motifs_counts <- combined_counts_metrics %>%
+  mutate(Value = as.numeric(Value)) %>%
+  group_by(sample, Metric) %>%
+  summarize(sumValue = sum(Value)) %>%
+  split(.$sample)
+
+#Number of valid reads
+valid_counts <- lapply(motifs_counts, function(df) {
+  passed_reads <- df %>%
+    filter(Metric == "Number of passed reads") %>%
+    pull(sumValue) %>% as.numeric()
+  return(passed_reads)})
+
+#number of unique utrs
+my_infiles = list.files(path = "sutrCounts.dir", pattern="_sUTR_counts.tsv", recursive = T, full.names = T)
+my_utrs <- lapply(my_infiles, function(x) read.table(x, header=T, sep="\t"))
+naming <- str_remove_all(my_infiles, "sutrCounts.dir\\/|_sUTR_counts\\.tsv")
+names(my_utrs) <- naming
+
+#number of unique utrs
+numUTRs <- lapply(my_utrs, nrow)
+
+# Combine data frames into a single data frame with a group column
+combined_data <- do.call(rbind, Map(cbind, my_utrs, sample = naming))
+```
+
+### Summary of Reads that Pass Pipeline Tasks
+```{r pipelineSummary, echo=F}
+trimmed_counts <- check_empty_list(trimmed_counts)
+mapped_reads <- check_empty_list(mapped_reads)
+all_counts <- data.frame(
+  NumReads = unlist(original_counts),
+  TrimmedReads = unlist(trimmed_counts),
+  UMIPassed = unlist(umi_passed),
+  MergedReads = unlist(merged_counts),
+  MappedReads = unlist(mapped_reads),
+  ValidReads = unlist(valid_counts),
+  NumUniqueSUTRs = unlist(numUTRs)
+)
+
+all_counts <- data.frame(lapply(all_counts, convert_to_int))
+
+all_counts <- all_counts %>% transmute(NumReads = NumReads,
+                         "% TrimmedReads" = ifelse(is.na(TrimmedReads), NA, (TrimmedReads / NumReads) * 100),
+                         "% UMIPassed" = round((UMIPassed/NumReads)*100),
+                         "% MergedReads" = round((MergedReads/NumReads)*100),
+                         "% MappedSpikeIn" = round((MappedReads/NumReads)*100),
+                         "% ValidReads" = round((ValidReads/NumReads)*100),
+                         numUniqueSUTRs = NumUniqueSUTRs
+                         )
+rownames(all_counts) <- naming
+all_counts %>% kable() %>% 
+  kable_styling("striped", full_width = F) 
+```
+
+<br>
+
+### Assessing Sequencing Depth {.tabset} 
+The ratio of singletons (UMI cluster of a single molecule) versus the total number of UMI clusters indicates the potential to discover new sequences in further sequencing experiments. A high ratio indicates there is more to be discovered, while a low ratio indicates we have sequenced the same molecules several times.  
+
+Graph1: Barchart of the frequency of the counts of each unique SUTR.
+
+Graph2: Comparing UMI count to the number of reads - if this curve plateaus, then it suggests that additional sequencing is unlikely to yield increases in library complexity because most unique molecules have already been discovered.  
+
+Graph3: Comparing unique SUTRs to the number of reads indicates the potential to discover more SUTRs. If the graph plateaus then additional sequencing is unlikely to increase the number of unique SUTRs.
+
+
+```{r results='asis', echo=FALSE, message=FALSE, warning=FALSE}
+#This bit is from the logs
+my_infiles <- list.files(path = "sutrCounts.dir", pattern="_stats.txt", recursive = T, full.names = T)
+dfs <- lapply(my_infiles, function(x) read_delim(x, delim = ": ", col_names = c("Metric", "Value"), show_col_types = F))
+numSingletons <- lapply(dfs, function(df){
+  utrs <- df %>% filter(Metric =="Ratio of singletons to total number of UMI clusters") %>% 
+    pull(Value) %>% as.numeric()
+  return(utrs)
+})
+names(numSingletons) <- naming
+avgUMIs <- lapply(dfs, function(df){
+  umis <- df %>% filter(Metric =="Average UMIs per UTR") %>% 
+    pull(Value) %>% as.integer()
+  return(umis)
+})
+names(avgUMIs) <- naming
+
+numSingletons_noSingles <- lapply(dfs, function(df){
+  utrs <- df %>% filter(Metric =="Ratio of singletons to clusters (excluding singletons)") %>% 
+    pull(Value) %>% as.numeric()
+  return(utrs)
+})
+names(numSingletons_noSingles) <- naming
+avgUMIs_noSingles <- lapply(dfs, function(df){
+  umis <- df %>% filter(Metric =="Average UMIs per UTR (excluding singles)") %>% 
+    pull(Value) %>% as.integer()
+  return(umis)
+})
+names(avgUMIs_noSingles) <- naming
+
+
+countsHist <- combined_data %>% 
+  group_by(sample, counts) %>% 
+  summarise(freq = n()) %>% 
+  split(.$sample)
+
+countsHist_noSingle <- countsHist %>% lapply(., function(df) df %>% filter(.$counts !=1))
+
+#Table of number of singletons or unique utrs per number of reads
+my_infiles <- list.files(path = "sutrCounts.dir", pattern="empiricalCounts.tsv", recursive = T, full.names = T)
+dfs <- lapply(my_infiles, function(x) read.table(x, header=T, sep="\t"))
+names(dfs) <- basename(my_infiles)
+dfs <- do.call(rbind, Map(cbind, dfs))
+dfs$sample <- sub("\\.merged.*", "", rownames(dfs))
+split_dfs <- split(dfs, dfs$sample)
+
+split_dfs <- Map(function(df, last_fragment_read) {
+  df <- df[order(df$Read_Count), ]
+  x <- nrow(df) - 1 # row number for second to last fragment
+  df[nrow(df), "Read_Count"] <- as.integer(df[x, "Read_Count"]) + as.integer(last_fragment_read$Value) #add the last fragment read count with second to last fragment read count to get the correct total reads 
+  df <- df[-ncol(df)]
+  return(df)
+}, split_dfs, last_fragment_reads)
+
+# remove 1 counts from the number of unique_utrs bc they will be eliminated
+split_dfs_noSingle <- lapply(split_dfs, function(df) {
+  df <- df %>% mutate(Unique_UTRs = Unique_UTRs - SingleCounts,
+                UMI_Count = UMI_Count - SingleCounts)
+  # Create a new dataframe with (0, 0) coordinates
+  coords_df <- data.frame(Singletons=0,	Unique_UTRs=0,	Read_Count=0,	UMI_Count=0,	SingleCount_SingleUMI = 0, SingleCounts=0, Percent_singleton_per_Counts=0)
+  # Bind the coordinates dataframe to the original dataframe
+  new_df <- rbind(df, coords_df)
+  return(new_df)
+})
+
+singleton_counts <- lapply(split_dfs, function(df) {
+  # Create a new dataframe with (0, 0) coordinates
+  coords_df <- data.frame(Singletons=0,	Unique_UTRs=0,	Read_Count=0,	UMI_Count=0,	SingleCount_SingleUMI = 0, SingleCounts=0, Percent_singleton_per_Counts=0)
+  # Bind the coordinates dataframe to the original dataframe
+  new_df <- rbind(df, coords_df)
+  return(new_df)
+})
+
+#what proportion are the single counts to the total counts
+single_perc <- lapply(countsHist, function(df) {
+  singles <- df %>% filter(counts == 1) %>% pull(freq)
+  perc_singles <- round(singles/sum(df$freq)*100)
+  return(perc_singles)
+  })
+
+
+max_x <- max(sapply(singleton_counts, function(x) max(x$Read_Count)))
+max_y <- max(sapply(singleton_counts, function(x) max(x$UMI_Count)))
+max_y_utrs <- max(sapply(singleton_counts, function(x) max(x$Unique_UTRs)))
+
+for(name in naming) {
+
+  cat('\n')
+
+  cat('#### ', name, '{.tabset}   \n\n')
+  
+  cat("\n\n", paste0("The singlton:UMI clusters ratio is: ", numSingletons[[name]]))
+  cat("\n\n", paste0("The average number of UMIs per SUTR is: ", avgUMIs[[name]]), "\n\n")
+  cat("\n\n", paste0("The % of single counts relative to total counts: ", single_perc[[name]],"\n\n"))
+
+  # Plot bar chart
+  cat('##### All Data   \n\n')
+  
+  p <- ggplot(countsHist[[name]], aes(x = counts, y = freq)) +
+    geom_bar(stat = "identity", fill = "skyblue", color = "black") +
+    labs(title = "Bar Chart of CountsPerUTR and Frequencies", x = "Counts", y = "Frequency")+
+    xlim(0,50)
+  print(p)
+  
+  cat('\n\n')
+
+  mycounts <- singleton_counts[[name]]
+  p <- ggplot(mycounts, aes(x=Read_Count, y=UMI_Count))+
+    geom_line()+
+    labs(x = "Number of Reads", y = "Number of UMIs")+
+    ggtitle("UMI_Count v. Reads")+
+    scale_x_continuous(labels = scales::number_format(scale = 1e-6, suffix = "M"), breaks = seq(0, max_x, by = 10e6))+
+    ylim(0, max_y)
+  print(p)
+  
+  p <- ggplot(mycounts, aes(x=Read_Count, y=Unique_UTRs))+
+    geom_line()+
+    labs(x = "Number of Reads", y = "Number of Unique UTRs")+
+    ggtitle("Unique SUTRs v. Reads")+
+    scale_x_continuous(labels = scales::number_format(scale = 1e-6, suffix = "M"), breaks = seq(0, max_x, by = 10e6))+
+    ylim(0, max_y_utrs)
+  print(p)
+  
+  cat('\n\n')
+  
+  cat('##### Single Counts Removed    \n\n')
+  
+  my_singleCountsingleUMI <- lapply(split_dfs_noSingle, function(df){colSums(df)})
+  cat("\n\n", paste0("The singlton:UMI clusters ratio (excluding UTRs with single count) is: ", numSingletons_noSingles[[name]]))
+  cat("\n\n", paste0("The average number of UMIs per SUTR (excluding UTRs with single count) is: ", avgUMIs_noSingles[[name]]), "\n\n")
+  cat("\n\n", paste0("The number of singleCount/singleUMI UTRs: ", my_singleCountsingleUMI[[name]][["SingleCount_SingleUMI"]]))
+  cat("\n\n", paste0("The number of UTRs with a single count: ", my_singleCountsingleUMI[[name]][["SingleCounts"]]))
+  
+  p <- ggplot(countsHist_noSingle[[name]], aes(x = counts, y = freq)) +
+    geom_bar(stat = "identity", fill = "skyblue", color = "black") +
+    labs(title = "Bar Chart of CountsPerUTR and Frequencies", x = "Counts", y = "Frequency")+
+    xlim(0,50)
+  print(p)
+  
+  mycounts <- split_dfs_noSingle[[name]]
+  p <- ggplot(mycounts, aes(x=Read_Count, y=UMI_Count))+
+    geom_line()+
+    labs(x = "Number of Reads", y = "Number of UMIs")+
+    ggtitle("UMI_Count v. Reads")+
+    scale_x_continuous(labels = scales::number_format(scale = 1e-6, suffix = "M"), breaks = seq(0, max_x, by = 10e6))+
+    ylim(0, max_y)
+  print(p)
+  
+  p <- ggplot(mycounts, aes(x=Read_Count, y=Unique_UTRs))+
+    geom_line()+
+    labs(x = "Number of Reads", y = "Number of Unique UTRs")+
+    ggtitle("Unique SUTRs v. Reads")+
+    scale_x_continuous(labels = scales::number_format(scale = 1e-6, suffix = "M"), breaks = seq(0, max_x, by = 10e6))+
+    ylim(0, max_y_utrs)
+  print(p)
+  
+  cat('\n')
+
+}
+
+```
+
+
+<br>
+
+### Summary of Reads that Failed {.tabset}
+
+#### Failed Merge Summary
+% Failed is the percent of failed reads out of total reads.
+
+The remaining are percent failed in each category out of the total reads.
+```{r failedMerge, echo=F}
+summary_failed <- failed_counts %>% bind_rows(.id = "sample") %>% 
+  pivot_wider(names_from = "Metric", values_from = "Value") %>% 
+  column_to_rownames(var = "sample") %>% 
+  transmute("% Failed" = round((.$'Total number of reads that fail merging')/all_counts$NumReads*100, digits = 1),
+            "NumFailed" = .$'Total number of reads that fail merging',
+            "% EmptyVector" = round(((rowSums(dplyr::select(., 2:4)))/all_counts$NumReads)*100, digits = 1),
+            "% RevSUTR/RevMotifs" = round((.$'SUTR in reverse orientation' + .$'SUTR contains reverse motif(s)')/all_counts$NumReads*100, digits = 1),
+            "% TooLong" = round(.$'SUTR is too long'/all_counts$NumReads*100, digits = 1),
+            "% UnknownFailed" = round((.$'Remaining unknown reads')/all_counts$NumReads*100, digits = 1)) 
+  
+summary_failed %>% kable() %>% 
+      kable_styling("striped", full_width = F) 
+```
+#### Failed Motif Content
+% Failed is the percent of failed reads out of total merged reads.
+
+The remaining are percent failed in each category out of the total reads.
+```{r FailedMotifContent, echo=F}
+summary_failed <- motifs_counts %>% bind_rows(.id = "sample") %>% 
+  pivot_wider(names_from = "Metric", values_from = "sumValue") %>% 
+  column_to_rownames(var = "sample") %>% 
+  mutate_all(~as.numeric(.))
+summary_failed <- summary_failed %>% transmute("% Failed" = round(.$`Total failed reads`/.$`Total number of reads`*100),
+            "NumFailed" = .$`Total failed reads`,
+            "% EmptyVector" = round((.$`Failed because empty vector`/all_counts$NumReads*100), digits = 1),
+            "% RevSUTR/RevMotifs" = round((.$`Failed because fully reversed UTR` + .$`Failed because contains one or more reverse motifs`)/all_counts$NumReads*100, digits = 1),
+            "% NoDownstream" = round(.$`Failed because no sequence downstream of insert`/all_counts$NumReads*100, digits = 1),
+            "% Ambiguous Linker/Motif" = round(.$`Failed because of ambiguity in linker/motif (leads to no match)`/all_counts$NumReads*100, digits = 1)
+)
+  
+summary_failed %>% kable() %>% 
+      kable_styling("striped", full_width = F) 
+```
+
+### {-}
+
+<br>
+
+
+
+
+
+
+
+

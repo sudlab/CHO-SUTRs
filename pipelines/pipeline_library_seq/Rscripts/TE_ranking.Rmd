@@ -1,0 +1,205 @@
+---
+title: "Translation Analysis"
+author: "Mikayla Fernholz"
+output: html_document
+---
+
+# Overview
+
+The goal of this notebook is to rank SUTRs by their translation efficiency.
+
+**Experiment Summary: **  
+Cells were transfected with an IVT RNA SUTR library and incubated for 4 hours. Then, a polysome profiling experiment was conducted in biological triplicate. Following gradient fractionation, RNA was collected from 3 fractions of the sucrose gradient:  
+
+- Cytoplasmic Fraction : Lysate from the cytoplasm was obtained by nuclear-cytoplasm fractionation. This lysate was used to generate SUTR libraries and to load the sucrose gradient.
+- Low Polysomes Fraction: Samples containing 2-4 polysomes were pooled based on the A280 profile post-gradient fractionation.
+- High Polysomes Fraction: Samples containing 5+ polysomes were pooled based on the A280 profile post-gradient fractionation.
+
+Libraries were prepared using lexogen quant-seq fwd with custom library generation primers and sequenced at 100M reads per sample.
+
+**Objectives: **  
+1. Pre-processing: Filter for a minimum cytoplasmic count and normalize counts.
+2. Calculate the TE:  Compute the TE for each identified SUTR in every replicate.   
+3. Filter SUTRs by counts across multiple replicates.  
+3. Generate a ranked list of SUTRs based off their TE across replicates.  
+
+# Data preparation and pre-processing
+
+```{r setup, include=FALSE}
+knitr::opts_knit$set(root.dir = getwd()) # look for files relative to the current dir
+library(tidyverse)
+library(ggplot2)
+library(DESeq2)
+
+#function to calc. norm counts
+prep_norm_counts <- function(SUTR_counts_filtered){
+  if(!all(rownames(samples) %in% colnames(SUTR_counts_filtered))){
+    stop("Not all row names in 'samples' are present in the column names of the counts df")
+  } #Ensure formatted correctly
+  if(!all(rownames(samples) == colnames(SUTR_counts_filtered))){
+    stop("The order of rownames in 'samples' does not match the column names of the counts df")
+  }
+  
+  #Create dds object
+  dds <- DESeqDataSetFromMatrix(countData = SUTR_counts_filtered,
+                                colData = mysamples,
+                                design = ~ condition)
+  dds <- estimateSizeFactors(dds) #Account for differences in lib size and read depth
+  
+  # size factor normalization
+  norm_counts <- counts(dds, normalized=TRUE)
+  
+  return(norm_counts)
+}
+
+# function for turning a count df (one col per sample) into long format (one row per rep + time + sUTR)
+make_longer <- function(df){
+  df %>% 
+      rownames_to_column(var = "SUTR_ID") %>%
+      pivot_longer(cols = starts_with("stab"),
+               names_to = c("time", "replicate"),
+               names_pattern = ".*_(.*)h_(R\\d)") %>% 
+      mutate(time = as.numeric(time))
+}
+
+# function to calculate TE
+#computes TE per replicates, then averages 
+computeTE <- function(countMatrix){
+  df <- as.data.frame(countMatrix)
+  # multiply the low and high fractions by their multiplier
+  df <- df %>% mutate_at(vars(contains("low")), ~ . *3) %>% 
+    mutate_at(vars(contains("high")), ~ . *22.5)
+  
+  df <- df %>% 
+    rownames_to_column(var = "SUTR_ID") %>% # add back sutr id
+    #several rows per sutr, each containing rep and fraction info
+    pivot_longer(cols = -SUTR_ID, names_to = c("fraction", "replicate"), names_pattern = "(?:.*_)?(.*)_(R\\d)") %>% 
+    pivot_wider(names_from = fraction, values_from = value) %>% # one row per utr and per replicate
+    mutate(TE = (low + high)/cyto) %>% #calc TE
+    dplyr::select(-cyto, -low, -high) %>% # no longer need the individual counts
+    pivot_wider(names_from = replicate, values_from = TE) %>% #one col per rep, one row per utr
+    column_to_rownames("SUTR_ID") %>% 
+    #inf values of TE occur when cyto = 0, set these to NA
+    #NaN occurs if no counts in any fraction, set these to NA
+    mutate(across(everything(), ~replace(., is.infinite(.) | is.nan(.), NA))) %>% 
+    rownames_to_column(var = "SUTR_ID")
+  df$avgTE <- rowMeans(df[, c("R1","R2","R3")], na.rm = TRUE)
+  df$TE_SD <- apply(df[,c("R1","R2","R3")], 1, sd, na.rm = TRUE)
+
+  df <- left_join(df, SUTR_info, by="SUTR_ID") # add back the motif order and stats
+  
+  return(df)
+}
+```
+
+## Import and format SUTR counts
+
+```{r dataFormatting, include = FALSE}
+#Create table of SUTRs across all samples
+files.list <- list.files(path = "./sutrCounts.dir/", pattern = "sUTR_counts\\.tsv$",
+  full.names = TRUE,
+  recursive = TRUE) # get all the sutr counts tsvs
+sample_names <- strsplit(basename(files.list), "_sUTR_counts.tsv") %>% unlist() #Get the basename
+names(files.list) <- sample_names #Name the file list
+
+#Make list of data tables containing MotifOrder, length, NumOfMotifs, Counts
+my.datatables <- lapply(files.list, function(x) {read.table(x, header =T,  sep = '\t') %>% 
+    dplyr::select(-sUTR_ID, -IsUniqueSingletonUMI)})
+
+  # Merge all the tables together, where an SUTR is not present in a sample put a 0
+# there will be a count col for each sample
+merged_df <- my.datatables %>%
+  purrr::reduce(function(x, y) full_join(x, y, by = c("MotifsOrder", "length", "NumberOfMotifs"))) %>% 
+  mutate_all(~tidyr::replace_na(., 0))
+merged_df$SUTR_ID <- as.character(seq_len(nrow(merged_df))) #give each utr an id
+
+# making a separate df to store ID and utr info, and a separate df to store id and counts
+SUTR_info <- merged_df %>% dplyr::select(SUTR_ID, MotifsOrder, length, NumberOfMotifs)
+SUTR_counts <- merged_df %>% column_to_rownames("SUTR_ID") %>% dplyr::select(starts_with("counts"))
+names(SUTR_counts) <- names(my.datatables) #assign sample names to count columns
+saveRDS(SUTR_counts, "./results.dir/RObjects/SUTR_counts.RDS")
+rm(my.datatables)
+rm(merged_df)
+gc()
+
+# turn the counts df to longer format - each sutr with its associated fraction, replicate gets 1 row
+counts_longer <- SUTR_counts %>%
+  rownames_to_column(var = "SUTR_ID") %>%
+  pivot_longer(cols = starts_with("trip"),
+               names_to = c("fraction", "replicate"),
+               names_pattern = ".*_(.*)_(R\\d)")
+
+# create a simple df for colData for deseq2
+mysamples <- data.frame(condition = stringr::str_extract(sample_names, "cyto|low|high"))
+rownames(mysamples) <- sample_names
+```
+
+## Filter SUTRs
+
+Proceeding with the samples which have been pre-filtered as follows:   
+Counts >=1 in 3 replicates of cyto and other fraction 
+
+```{r}
+# sutrs with at least one replicate with at least 1 count in cyto and at least 1 count in low or high 
+reps_2frac_1count <- counts_longer %>% 
+  group_by(SUTR_ID, replicate) %>% 
+  pivot_wider(names_from = fraction, values_from = value, values_fill = list(value = 0)) %>% 
+  filter(cyto > 0) %>%
+  # apply conditions across replicates for the same SUTR_ID
+  group_by(SUTR_ID) %>%
+  # summarize data to check the conditions across replicates
+  summarise(
+    cyto_count = sum(cyto > 0),
+    low_count = sum(low > 0),
+    high_count = sum(high > 0),
+    .groups = "drop"
+  )
+
+# pre-filter the counts
+pre_filtered_counts <-  reps_2frac_1count %>% filter(cyto_count>1 & low_count>1 | cyto_count>1 & high_count>1) %>% pull(SUTR_ID)
+pre_filtered_counts <- SUTR_counts[rownames(SUTR_counts) %in% pre_filtered_counts,]
+
+# normalize 
+SUTR_norm_counts <- prep_norm_counts(pre_filtered_counts)
+```
+
+## Calculate TE
+
+```{r calcTE}
+# calculate TE 
+TE <- computeTE(SUTR_norm_counts)
+```
+
+
+# Final SUTR selection
+
+Rank SUTRs in each replicate and then order by max Rank. 
+
+```{r selectMethod}
+# rank sutrs in each replicate
+sutrs_ranked_rep <- TE %>%
+  filter(!is.na(TE_SD)) %>%  # get rid of UTRs which may have only NAs (shouldn't be the case bc of how we filtered)
+  mutate(Rank = rank(-avgTE, ties.method = "average")) %>% 
+  dplyr::select(SUTR_ID, R1,R2,R3, avgTE) %>% 
+  pivot_longer(cols = starts_with("R"), names_to = "Replicate", values_to = "repTE") %>% 
+  group_by(Replicate) %>% 
+  arrange(desc(repTE)) %>% 
+  mutate(rank = row_number()) %>% 
+  ungroup()
+
+# get the meanRank across 2 reps
+final_sutrs <- sutrs_ranked_rep %>% 
+  pivot_wider(id_cols = c(SUTR_ID, avgTE), names_from = Replicate, values_from = c(repTE, rank)) %>% 
+  rowwise() %>% 
+  mutate(maxRank = max(c(rank_R3, rank_R1, rank_R2), na.rm = TRUE)) %>% 
+  arrange(maxRank) %>% 
+  ungroup() %>% 
+  mutate(Rank = rank(maxRank, ties.method = "average")) %>% 
+  left_join(TE %>% dplyr::select(SUTR_ID, MotifsOrder), by = c("SUTR_ID")) %>% 
+  dplyr::select(-SUTR_ID) %>% 
+  dplyr::select(SUTR = MotifsOrder, everything())
+
+# write to file
+write.table(final_sutrs, "ranked_sutrs_translation.tsv", quote = F, sep = "\t", 
+            row.names = F, col.names = T)
+```
