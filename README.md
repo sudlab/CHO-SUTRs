@@ -16,8 +16,7 @@ CHO-SUTRs/
 │   └── pipeline_library_seq/
 │
 ├── env.yml
-├── README.md
-└── LICENSE
+└── README.md
 ```
 
 ### Pipelines
